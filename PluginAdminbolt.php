@@ -190,7 +190,7 @@ class PluginAdminbolt extends ServerPlugin
         }
 
         if ($password === '' && !empty($response['password'])) {
-            $userPackage->setCustomField('Password', (string) $response['password']);
+            $userPackage->setPassword((string) $response['password']);
         }
     }
 
