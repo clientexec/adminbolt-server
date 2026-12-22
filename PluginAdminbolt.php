@@ -11,6 +11,7 @@ class PluginAdminbolt extends ServerPlugin
         'testConnection' => true,
         'showNameservers' => false,
         'directlink' => true,
+        'admindirectlink' => true,
         'upgrades' => true
     ];
 
@@ -21,6 +22,8 @@ class PluginAdminbolt extends ServerPlugin
 
     private ?int $lastStatus = null;
     private array $lastResponse = [];
+    // Warnings the panel returned with a successful action, shown after the action's message
+    private array $warnings = [];
 
     public function getVariables(): array
     {
@@ -37,7 +40,7 @@ class PluginAdminbolt extends ServerPlugin
             ],
             'API Key' => [
                 'type' => 'text',
-                'description' => 'API key from Security > API Keys in the AdminBolt admin panel (or the reseller panel when using the reseller API).',
+                'description' => 'API key from Security > API Keys in the AdminBolt admin panel (or the reseller panel when using the reseller API). The Login link on the server list also needs the key to list POST /api/admin/generate-sso-token as an allowed endpoint. "Allow all endpoints" does not include it.',
                 'value' => ''
             ],
             'API Secret' => [
@@ -84,11 +87,29 @@ class PluginAdminbolt extends ServerPlugin
             'package_vars_values' => [
                 'type' => 'hidden',
                 'description' => 'Package Settings',
-                'value' => []
+                'value' => [
+                    'ssh_access' => [
+                        'type' => 'dropdown',
+                        'multiple' => false,
+                        'getValues' => 'getSshAccessValues',
+                        'label' => lang('SSH Access'),
+                        'description' => lang('Set when an account is created or moved to this package. Panel default leaves SSH access as AdminBolt has it.'),
+                        'value' => ''
+                    ]
+                ]
             ]
         ];
 
         return $variables;
+    }
+
+    public function getSshAccessValues($serverId): array
+    {
+        return [
+            '' => lang('Panel default'),
+            'enabled' => lang('Enabled'),
+            'disabled' => lang('Disabled')
+        ];
     }
 
     public function validateCredentials($args)
@@ -101,7 +122,7 @@ class PluginAdminbolt extends ServerPlugin
         $args = $this->buildParams($userPackage);
         $this->create($args);
 
-        return sprintf('%s has been created.', $userPackage->getCustomField('Domain Name'));
+        return $this->addWarnings(sprintf('%s has been created.', $userPackage->getCustomField('Domain Name')));
     }
 
     public function doDelete($args): string
@@ -119,7 +140,7 @@ class PluginAdminbolt extends ServerPlugin
         $args = $this->buildParams($userPackage, $args);
         $this->update($args);
 
-        return sprintf('%s has been updated.', $userPackage->getCustomField('Domain Name'));
+        return $this->addWarnings(sprintf('%s has been updated.', $userPackage->getCustomField('Domain Name')));
     }
 
     public function doSuspend($args): string
@@ -128,7 +149,7 @@ class PluginAdminbolt extends ServerPlugin
         $args = $this->buildParams($userPackage);
         $this->suspend($args);
 
-        return sprintf('%s has been suspended.', $userPackage->getCustomField('Domain Name'));
+        return $this->addWarnings(sprintf('%s has been suspended.', $userPackage->getCustomField('Domain Name')));
     }
 
     public function doUnSuspend($args): string
@@ -137,7 +158,7 @@ class PluginAdminbolt extends ServerPlugin
         $args = $this->buildParams($userPackage);
         $this->unsuspend($args);
 
-        return sprintf('%s has been unsuspended.', $userPackage->getCustomField('Domain Name'));
+        return $this->addWarnings(sprintf('%s has been unsuspended.', $userPackage->getCustomField('Domain Name')));
     }
 
     public function create($args): void
@@ -154,7 +175,7 @@ class PluginAdminbolt extends ServerPlugin
         $data = [
             'domain' => $domain,
             'hosting_plan' => $this->getPlanName($args)
-        ];
+        ] + $this->getSshAccess($args);
 
         if ($username !== '') {
             $data['username'] = $username;
@@ -192,33 +213,36 @@ class PluginAdminbolt extends ServerPlugin
         if ($password === '' && !empty($response['password'])) {
             $userPackage->setPassword((string) $response['password']);
         }
+
+        $this->collectWarning($args, 'create', $response);
     }
 
     public function delete($args): void
     {
-        $userPackage = new UserPackage($args['package']['id']);
-        $accountId = $this->findAccountId($args);
-        if ($accountId === null) {
+        $account = $this->findAccount($args);
+        if ($account === null) {
             CE_Lib::log(4, 'AdminBolt: no account found for package ' . $args['package']['id'] . ', treating as already terminated');
-            $userPackage->setCustomField(self::ACCOUNT_ID_FIELD, '');
+            $this->storeAccountId($args, '');
             return;
         }
 
         // A 404 means the account is already gone on the panel, so let the cancellation complete
-        $this->request($args, 'DELETE', 'hosting-accounts/' . $accountId, [], [], [404]);
-        $userPackage->setCustomField(self::ACCOUNT_ID_FIELD, '');
+        $this->request($args, 'DELETE', 'hosting-accounts/' . $account['id'], [], [], [404]);
+        $this->storeAccountId($args, '');
     }
 
     public function suspend($args): void
     {
         $accountId = $this->getAccountId($args);
-        $this->request($args, 'POST', 'hosting-accounts/' . $accountId . '/suspend');
+        $response = $this->request($args, 'POST', 'hosting-accounts/' . $accountId . '/suspend');
+        $this->collectWarning($args, 'suspend', $response);
     }
 
     public function unsuspend($args): void
     {
         $accountId = $this->getAccountId($args);
-        $this->request($args, 'POST', 'hosting-accounts/' . $accountId . '/unsuspend');
+        $response = $this->request($args, 'POST', 'hosting-accounts/' . $accountId . '/unsuspend');
+        $this->collectWarning($args, 'unsuspend', $response);
     }
 
     public function update($args): void
@@ -234,9 +258,10 @@ class PluginAdminbolt extends ServerPlugin
                     ]);
                     break;
                 case 'package':
-                    $this->request($args, 'PUT', 'hosting-accounts/' . $accountId, [
+                    $response = $this->request($args, 'PUT', 'hosting-accounts/' . $accountId, [
                         'hosting_plan' => $this->getPlanName($args)
-                    ]);
+                    ] + $this->getSshAccess($args));
+                    $this->collectWarning($args, 'package change', $response);
                     break;
                 case 'domain':
                     $unsupported[] = 'AdminBolt does not allow changing the main domain of an account.';
@@ -255,13 +280,9 @@ class PluginAdminbolt extends ServerPlugin
     public function getAvailableActions($userPackage): array
     {
         $args = $this->buildParams($userPackage);
-        $account = $this->lookupAccount($args);
+        $account = $this->findAccount($args);
         if ($account === null) {
             return ['Create'];
-        }
-
-        if (!empty($account['id']) && $userPackage->getCustomField(self::ACCOUNT_ID_FIELD) != $account['id']) {
-            $userPackage->setCustomField(self::ACCOUNT_ID_FIELD, (string) $account['id']);
         }
 
         $actions = [];
@@ -337,51 +358,171 @@ class PluginAdminbolt extends ServerPlugin
         return $response['link'];
     }
 
-    private function getAccountId(array $args): int
+    /**
+     * One-time login link to the admin panel for the server list, or false when the panel refuses it.
+     * The server list only shows a generic error, so the reason is logged.
+     */
+    public function getAdminDirectLink($args): string|false
     {
-        $accountId = $this->findAccountId($args);
-        if ($accountId === null) {
-            throw new CE_Exception(sprintf('Unable to find the account for %s on AdminBolt.', $args['package']['domain_name']));
+        if (!empty($args['plugin_adminbolt_Use_Reseller_API'])) {
+            $this->logError('AdminBolt: admin panel login needs an administrator key, but this server uses the reseller API');
+            return false;
         }
 
-        return $accountId;
+        try {
+            $response = $this->request(['server' => ['variables' => $args]], 'POST', 'admin/generate-sso-token');
+        } catch (CE_Exception $e) {
+            $this->logError('AdminBolt admin panel login failed. Check that the API key lists POST /api/admin/generate-sso-token as an allowed endpoint. ' . $e->getMessage());
+            return false;
+        }
+
+        if (empty($response['sso_url'])) {
+            $this->logError('AdminBolt admin panel login failed: no login URL was returned');
+            return false;
+        }
+
+        return (string) $response['sso_url'];
     }
 
-    private function findAccountId(array $args): ?int
+    private function getAccountId(array $args): int
     {
-        $userPackage = new UserPackage($args['package']['id']);
-        $storedId = $userPackage->getCustomField(self::ACCOUNT_ID_FIELD);
-        if (is_numeric($storedId) && (int) $storedId > 0) {
-            return (int) $storedId;
+        $account = $this->findAccount($args);
+        if ($account === null) {
+            throw new CE_Exception(sprintf('Unable to find the account for %s on AdminBolt. If it exists there, enter its AdminBolt id in the package\'s External VPS/Package ID field.', $args['package']['domain_name']));
         }
 
-        // Nothing stored yet (imported or older service), so re-link on the unique username
-        $account = $this->lookupAccount($args);
-        if ($account === null || empty($account['id'])) {
+        return $account['id'];
+    }
+
+    /**
+     * The package's account on the panel, or null when it has none or the stored one no longer exists.
+     * The stored id is never replaced by a lookup, and its username must match the package, so an action can't reach
+     * another client's account.
+     */
+    private function findAccount(array $args): ?array
+    {
+        $storedId = trim((string) ($args['package']['ServerAcctProperties'] ?? ''));
+        if (!is_numeric($storedId) || (int) $storedId <= 0) {
+            // Nothing stored yet (imported or older service)
+            $account = $this->lookupAccount($args);
+            if ($account !== null) {
+                $this->storeAccountId($args, (string) $account['id']);
+            }
+
+            return $account;
+        }
+
+        $accountId = (int) $storedId;
+        $response = $this->request($args, 'GET', 'hosting-accounts/' . $accountId, [], [], [404]);
+        if ($response === null) {
             return null;
         }
 
-        $userPackage->setCustomField(self::ACCOUNT_ID_FIELD, (string) $account['id']);
+        $account = isset($response['username']) ? $response : (array) ($response['hostingAccount'] ?? ($response['data'] ?? []));
+        $panelUsername = (string) ($account['username'] ?? '');
+        $username = trim((string) $args['package']['username']);
 
-        return (int) $account['id'];
+        if ($username === '' || strcasecmp($panelUsername, $username) !== 0) {
+            throw new CE_Exception(sprintf('AdminBolt account id %d belongs to "%s", but this package\'s username is "%s". Nothing was changed on AdminBolt. Check the package\'s User Name and External VPS/Package ID fields.', $accountId, $panelUsername, $username));
+        }
+
+        $account['id'] = $accountId;
+
+        return $account;
     }
 
+    /**
+     * Finds an account for a package with no stored id. The username alone is not enough, since the account using it
+     * can belong to another client, so the domain must match too.
+     */
     private function lookupAccount(array $args): ?array
     {
         $username = trim((string) $args['package']['username']);
-        if ($username === '') {
+        $domain = trim((string) $args['package']['domain_name']);
+        if ($username === '' || $domain === '') {
             return null;
         }
 
         $response = $this->request($args, 'GET', 'hosting-accounts', [], ['username' => $username]);
+        $matches = [];
 
         foreach ($this->extractList($response) as $account) {
-            if (is_array($account) && ($account['username'] ?? '') === $username) {
-                return $account;
+            if (!is_array($account) || empty($account['id']) || strcasecmp((string) ($account['username'] ?? ''), $username) !== 0) {
+                continue;
             }
+
+            if (strcasecmp((string) ($account['domain'] ?? ''), $domain) !== 0) {
+                CE_Lib::log(4, 'AdminBolt: account id ' . $account['id'] . ' has the username of package ' . $args['package']['id'] . ' but a different domain, so it was not linked');
+                continue;
+            }
+
+            $account['id'] = (int) $account['id'];
+            $matches[] = $account;
         }
 
-        return null;
+        if (count($matches) > 1) {
+            throw new CE_Exception(sprintf('AdminBolt has more than one account with the domain %s and the username %s. Nothing was changed. Enter the right account\'s id in the package\'s External VPS/Package ID field.', $domain, $username));
+        }
+
+        return $matches[0] ?? null;
+    }
+
+    protected function storeAccountId(array $args, string $accountId): void
+    {
+        $userPackage = new UserPackage($args['package']['id']);
+        $userPackage->setCustomField(self::ACCOUNT_ID_FIELD, $accountId);
+    }
+
+    /**
+     * The ssh_access field for the API, or nothing when the package leaves it to the panel
+     */
+    private function getSshAccess(array $args): array
+    {
+        return match ($args['package']['variables']['ssh_access'] ?? '') {
+            'enabled' => ['ssh_access' => true],
+            'disabled' => ['ssh_access' => false],
+            default => []
+        };
+    }
+
+    /**
+     * Keeps and logs the warning AdminBolt adds when an action succeeded but part of it was not applied, such as a
+     * suspended site that may still be served
+     */
+    private function collectWarning(array $args, string $action, ?array $response): void
+    {
+        $warning = $response['warning'] ?? '';
+        if (!is_string($warning) || trim($warning) === '') {
+            return;
+        }
+
+        $warning = trim($warning);
+        if (!empty($response['next_step']) && is_string($response['next_step'])) {
+            $warning .= ' ' . trim($response['next_step']);
+        }
+
+        if (!empty($response['correlation_id']) && is_string($response['correlation_id'])) {
+            $warning .= ' (AdminBolt reference: ' . $response['correlation_id'] . ')';
+        }
+
+        $this->warnings[] = $warning;
+        $this->logError(sprintf('AdminBolt warning on %s of package %s: %s', $action, $args['package']['id'], $warning));
+    }
+
+    private function addWarnings(string $message): string
+    {
+        if (!empty($this->warnings)) {
+            $message .= ' AdminBolt warning: ' . implode(' ', $this->warnings);
+            $this->warnings = [];
+        }
+
+        return $message;
+    }
+
+    // Level 1 also adds it to the error events, where staff can see it for actions run by cron
+    protected function logError(string $message): void
+    {
+        CE_Lib::log(1, $message);
     }
 
     private function extractList(?array $response): array
@@ -471,7 +612,7 @@ class PluginAdminbolt extends ServerPlugin
         return 'https://' . $host . $prefix;
     }
 
-    private function request(array $args, string $method, string $endpoint, array $data = [], array $query = [], array $passStatuses = []): ?array
+    protected function request(array $args, string $method, string $endpoint, array $data = [], array $query = [], array $passStatuses = []): ?array
     {
         $url = $this->getBaseUrl($args) . '/' . $endpoint;
         if (!empty($query)) {
